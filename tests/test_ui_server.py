@@ -108,3 +108,74 @@ def test_api_shellcode(live_server):
         assert "nop_sled_detected" in data
         assert data["nop_sled_detected"] is True
 
+
+def _raw(host, port, method, path, host_header, body=None, extra_headers=None):
+    import http.client as _httpc
+    conn = _httpc.HTTPConnection(host, port, timeout=10)
+    headers = {"Host": host_header, "Connection": "close"}
+    if extra_headers:
+        headers.update(extra_headers)
+    conn.request(method, path, body=body, headers=headers)
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
+
+
+def _port_of(base_url):
+    return int(base_url.rsplit(":", 1)[1].rstrip("/"))
+
+
+def test_evil_host_rejected(live_server):
+    port = _port_of(live_server)
+    status, _, _ = _raw("127.0.0.1", port, "GET", "/api/health", "evil.example.invalid")
+    assert status == 403
+    status, _, _ = _raw(
+        "127.0.0.1", port, "POST", "/api/analyze", "evil.example.invalid",
+        body=b"{}", extra_headers={"Content-Type": "application/json"},
+    )
+    assert status == 403
+
+
+def test_security_headers_and_banner(live_server):
+    req = urllib.request.Request(f"{live_server}/api/health")
+    with urllib.request.urlopen(req) as resp:
+        assert resp.status == 200
+        assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+        assert "strict-origin" in (resp.headers.get("Referrer-Policy") or "")
+        csp = resp.headers.get("Content-Security-Policy") or ""
+        assert "frame-ancestors" in csp and "http://127.0.0.1:3000" in csp
+        assert resp.headers.get("Server", "").startswith("Payload-Entropy")
+        assert "Python" not in resp.headers.get("Server", "")
+        assert resp.headers.get("Access-Control-Allow-Origin") == "http://127.0.0.1"
+
+
+def test_body_cap_and_bad_length(live_server):
+    import urllib.error as _e
+    big = b"x" * (1_048_576 + 8)
+    status, _, _ = _raw(
+        "127.0.0.1", _port_of(live_server), "POST", "/api/analyze",
+        "127.0.0.1", body=big, extra_headers={"Content-Type": "application/json"},
+    )
+    assert status == 413
+    req = urllib.request.Request(
+        f"{live_server}/api/entropy",
+        data=json.dumps({"payload": "abc", "window_size": "notanint"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            status = resp.status
+    except _e.HTTPError as he:
+        status = he.code
+    assert status == 400
+
+
+def test_embedded_fallback_escapes_user_data(live_server):
+    assert "escapeHtml(data.normalized_payload)" in open(
+        __import__("os").path.join(
+            __import__("os").path.dirname(__file__), "..", "src",
+            "payload_entropy_studio", "ui_server.py",
+        )
+    ).read()
+

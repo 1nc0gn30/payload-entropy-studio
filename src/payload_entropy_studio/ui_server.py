@@ -89,6 +89,9 @@ EMBEDDED_STUDIO_HTML = """<!DOCTYPE html>
       document.getElementById('payload-input').value = samples[k];
       analyzePayload();
     }
+    function escapeHtml(s) {
+      return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
     async function analyzePayload() {
       const payload = document.getElementById('payload-input').value;
       const resp = await fetch('/api/analyze', {
@@ -97,7 +100,7 @@ EMBEDDED_STUDIO_HTML = """<!DOCTYPE html>
         body: JSON.stringify({payload})
       });
       const data = await resp.json();
-      document.getElementById('threat-summary').innerHTML = `<strong>${data.primary_threat}</strong> (Severity: ${data.severity}, Risk: ${data.risk_score}/100)<br>Shannon Entropy: ${data.entropy.shannon_entropy} bits<br>Normalized: <code>${data.normalized_payload}</code>`;
+      document.getElementById('threat-summary').innerHTML = `<strong>${escapeHtml(data.primary_threat)}</strong> (Severity: ${escapeHtml(data.severity)}, Risk: ${escapeHtml(data.risk_score)}/100)<br>Shannon Entropy: ${escapeHtml(data.entropy.shannon_entropy)} bits<br>Normalized: <code>${escapeHtml(data.normalized_payload)}</code>`;
     }
     analyzePayload();
   </script>
@@ -134,8 +137,103 @@ def _cors_origin(handler) -> str:
     return origin if origin and _is_local_origin(origin) else "http://127.0.0.1"
 
 
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+_MAX_BODY_BYTES = 1_048_576  # 1 MiB cap on JSON request bodies.
+
+
+class _BadRequest(Exception):
+    """Malformed request (bad Content-Length or JSON body) → HTTP 400."""
+
+
+class _BodyTooLarge(Exception):
+    """Oversized request body → HTTP 413."""
+
+
+def _is_trusted_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        hostname = host[1:].split("]")[0]
+    else:
+        hostname = host.split(":")[0].strip().lower()
+    return hostname in _TRUSTED_HOSTS
+
+
+def _parse_int(value, default, minimum, maximum, name="parameter"):
+    """Safe bounded int parsing (raises _BadRequest on garbage)."""
+    if value is None or value == "":
+        return default
+    try:
+        number = int(value)
+    except (ValueError, TypeError):
+        raise _BadRequest(f"Invalid {name}: must be an integer")
+    return min(max(number, minimum), maximum)
+
+
 class PayloadHTTPHandler(BaseHTTPRequestHandler):
     """HTTP Request Handler for Studio Web UI and REST API."""
+
+    server_version = "Payload-Entropy"
+    sys_version = ""
+
+    def _deny_non_loopback_host(self) -> bool:
+        """Reject DNS-rebinding style Host headers with 403. True when denied."""
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            self._send_json({"error": "Forbidden: non-loopback Host header"}, status=403)
+            return True
+        return False
+
+    def _send_security_headers(self) -> None:
+        """Loopback-hardened security headers on every response.
+
+        No X-Frame-Options on purpose: it cannot express an allowlist and
+        SAMEORIGIN would break the first-party Studio embed on :3000. The
+        CSP frame-ancestors allowlist below is the enforced framing policy.
+        """
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        # NOTE: script/style 'unsafe-inline' covers this page's own first-party
+        # init scripts + presentational attributes + preset onclick handlers
+        # (audited: no eval, no remote code, no user-input sinks — the server
+        # echo path is escaped in the fallback page). Fonts allowlisted for the
+        # JetBrains Mono / Space Grotesk webfonts.
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data: blob:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:*; "
+            "base-uri 'self'; "
+            "object-src 'none'",
+        )
+
+    def end_headers(self) -> None:
+        self._send_security_headers()
+        super().end_headers()
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        """Read and parse JSON request body (1 MiB cap; errors raise)."""
+        raw_len = (self.headers.get("Content-Length", "0") or "0").split(",")[0].strip()
+        try:
+            content_len = int(raw_len) if raw_len else 0
+        except ValueError:
+            raise _BadRequest("Invalid Content-Length")
+        if content_len < 0:
+            raise _BadRequest("Invalid Content-Length")
+        if content_len > _MAX_BODY_BYTES:
+            raise _BodyTooLarge("Payload Too Large")
+        if content_len == 0:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(content_len).decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as e:
+            raise _BadRequest(f"Invalid JSON: {e}")
+        return data if isinstance(data, dict) else {}
 
     def _set_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
@@ -152,11 +250,15 @@ class PayloadHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_OPTIONS(self) -> None:
+        if self._deny_non_loopback_host():
+            return
         self.send_response(204)
         self._set_cors_headers()
         self.end_headers()
 
     def do_GET(self) -> None:
+        if self._deny_non_loopback_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -221,6 +323,8 @@ class PayloadHTTPHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
 
+        if self._deny_non_loopback_host():
+            return
         if not _is_local_origin(self.headers.get("Origin")):
 
             self.send_error(403, "Cross-origin request blocked")
@@ -229,13 +333,13 @@ class PayloadHTTPHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        length = int(self.headers.get("Content-Length", 0))
-        raw_body = self.rfile.read(length) if length > 0 else b"{}"
-
         try:
-            body = json.loads(raw_body.decode("utf-8"))
-        except Exception:
-            self._send_json({"error": "Invalid JSON"}, status=400)
+            body = self._read_json_body()
+        except _BodyTooLarge as e:
+            self._send_json({"error": str(e)}, status=413)
+            return
+        except _BadRequest as e:
+            self._send_json({"error": str(e)}, status=400)
             return
 
         payload = body.get("payload", "")
@@ -253,7 +357,11 @@ class PayloadHTTPHandler(BaseHTTPRequestHandler):
             return
 
         elif path == "/api/entropy":
-            w_size = int(body.get("window_size", 32))
+            try:
+                w_size = _parse_int(body.get("window_size", 32), 32, 1, 4096, "window_size")
+            except _BadRequest as e:
+                self._send_json({"error": str(e)}, status=400)
+                return
             rep = analyze_entropy_profile(payload, window_size=w_size)
             self._send_json(rep.to_dict())
             return
@@ -285,7 +393,11 @@ class PayloadHTTPHandler(BaseHTTPRequestHandler):
                 analyze_markov_lsh_profile,
                 calculate_ngram_frequencies,
             )
-            order = int(body.get("order", 2))
+            try:
+                order = _parse_int(body.get("order", 2), 2, 1, 8, "order")
+            except _BadRequest as e:
+                self._send_json({"error": str(e)}, status=400)
+                return
             rep = analyze_markov_lsh_profile(payload)
             out = rep.to_dict()
             out["ngrams"] = calculate_ngram_frequencies(payload, n=order)
