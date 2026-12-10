@@ -620,6 +620,18 @@
               <div class="metric-val" id="valSpecial">0%</div>
               <div class="metric-label">Special Punctuation</div>
             </div>
+            <div class="metric-card">
+              <div class="metric-val" id="valChiSquare">0</div>
+              <div class="metric-label">Chi-Square (uniformity)</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-val" id="valPackingScore">0</div>
+              <div class="metric-label">Packing/Encryption Score</div>
+            </div>
+          </div>
+          <div style="display:flex; align-items:center; gap:0.5rem; margin-top:0.6rem; padding:0.5rem 0.75rem; background:rgba(0,0,0,0.25); border-radius:6px;">
+            <span style="font-size:0.72rem; letter-spacing:0.08rem; color:var(--text-secondary); text-transform:uppercase;">Chi-square assessment</span>
+            <span id="valChiAssessment" class="badge badge-egress">Awaiting input</span>
           </div>
         </div>
 
@@ -798,6 +810,17 @@
       // Kolmogorov approximation
       const compRatio = bytes.length ? Math.min(1.0, (globalEntropy / 8.0) * 1.1).toFixed(2) : '0.00';
       document.getElementById('valKolmogorov').textContent = compRatio;
+
+      // Chi-square uniformity (mirrors Python entropy_engine.py)
+      const chiSq = window.EntropyStats ? EntropyStats.computeChiSquare(bytes) : 0;
+      const chiAssess = window.EntropyStats ? EntropyStats.assessChiSquare(chiSq, bytes.length) : { label: '-', tone: 'neutral' };
+      const packing = window.EntropyStats ? EntropyStats.packingScore(globalEntropy, chiSq, bytes.length) : 0;
+      document.getElementById('valChiSquare').textContent = bytes.length ? chiSq.toFixed(1) : '0';
+      document.getElementById('valPackingScore').textContent = `${packing}/100`;
+      const chiBadge = document.getElementById('valChiAssessment');
+      chiBadge.textContent = bytes.length ? chiAssess.label : 'Awaiting input';
+      const toneMap = { red: 'var(--accent-red)', yellow: 'var(--accent-yellow)', green: 'var(--accent-green)', neutral: 'var(--text-secondary)' };
+      chiBadge.style.color = bytes.length ? toneMap[chiAssess.tone] : 'var(--text-secondary)';
 
       // Classification
       const classBadge = document.getElementById('classificationBadge');
@@ -1098,6 +1121,7 @@ alert tcp any any -> $HTTP_SERVERS $HTTP_PORTS (
   </script>
   
 
+  <script src="/entropy-stats.js"></script>
   <script src="/sovereign_tutorial.js"></script>
   <script>
     window.addEventListener("DOMContentLoaded", function() {

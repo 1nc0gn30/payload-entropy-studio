@@ -11,6 +11,7 @@
     "start": "python3 server.py",
     "serve": "python3 -m http.server 8080 --directory public",
     "test:ui": "python3 scripts/verify_ui.py",
+    "test:js": "node --test tests/",
     "electron": "electron .",
     "app": "electron .",
     "test": "python3 -m pytest -q"
